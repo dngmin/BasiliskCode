@@ -1,0 +1,552 @@
+import os
+
+import matplotlib.pyplot as plt
+import numpy as np
+# The path to the location of Basilisk
+# Used to get the location of supporting data.
+from Basilisk import __path__
+# import FSW Algorithm related support
+from Basilisk.simulation import GravityGradientEffector
+# import simulation related support
+from Basilisk.simulation import spacecraft
+# import general simulation support files
+from Basilisk.utilities import SimulationBaseClass
+from Basilisk.utilities import macros
+from Basilisk.utilities import orbitalMotion
+from Basilisk.utilities import simIncludeGravBody
+# attempt to import vizard
+from Basilisk.utilities import vizSupport
+from Basilisk.utilities import simHelpers
+
+from Basilisk.utilities import RigidBodyKinematics as rbk
+
+import pandas as pd
+
+bskPath = __path__[0]
+fileName = os.path.basename(os.path.splitext(__file__)[0])
+
+
+def hill_dcm(r_N, v_N):
+    """方向余弦行列 [HN] を返す（慣性系 N の成分を Hill(LVLH)系 H の成分に変換する）．
+
+    すなわち  v_H = [HN] v_N ．行は順に
+        i_r     : 動径方向（地心から衛星へ向かう向き＝天頂方向）
+        i_theta : 軌道進行方向（i_h × i_r）
+        i_h     : 軌道面法線方向（r × v の向き）
+
+    Basilisk 側の同等関数に依存せず自前で計算しているのは，
+    数式を明示してレビュー可能にするため．
+    """
+    r_N = np.asarray(r_N, dtype=float).flatten()
+    v_N = np.asarray(v_N, dtype=float).flatten()
+
+    i_r = r_N / np.linalg.norm(r_N)
+    h = np.cross(r_N, v_N)
+    i_h = h / np.linalg.norm(h)
+    i_theta = np.cross(i_h, i_r)
+
+    return np.array([i_r, i_theta, i_h])
+
+
+def run(*, show_plots, save_csv, Inertia, Bc, mass, sigma_BNInit, omega_BN_BInit, simulation_timestep, max_simulationTime, numDataPoints, orbit_data, attitude_frame="inertial"):
+    """
+    The scenarios can be run with the followings setups parameters:
+
+    Args:
+        show_plots (bool): Determines if the script should display plots
+        attitude_frame (str): 初期姿勢・初期角速度をどの座標系基準で与えるか
+
+            "inertial" : sigma_BNInit / omega_BN_BInit を慣性系 N 基準として
+                         そのまま使う（慣性固定に近い姿勢運動を見る場合）．
+            "lvlh"     : sigma_BNInit を LVLH(Hill)系からのずれ，
+                         omega_BN_BInit を軌道角速度からのずれとして解釈する．
+                         地球指向（nadir 指向）衛星の重力傾斜安定を見る場合はこちら．
+
+    """
+
+    # Create simulation variable names
+    simTaskName = "simTask"
+    simProcessName = "simProcess"
+
+    #  Create a sim module as an empty container
+    scSim = SimulationBaseClass.SimBaseClass()
+
+    # set the simulation time variable used later on
+    simulationTime = max_simulationTime
+
+    #
+    #  create the simulation process
+    #
+    dynProcess = scSim.CreateNewProcess(simProcessName)
+
+    # create the dynamics task and specify the integration update time
+    simulationTimeStep = macros.sec2nano(simulation_timestep)
+    dynProcess.addTask(scSim.CreateNewTask(simTaskName, simulationTimeStep))
+
+    #
+    #   setup the simulation tasks/objects
+    #
+
+    # initialize spacecraft object and set properties
+    scObject = spacecraft.Spacecraft()
+    scObject.ModelTag = "spacecraftBody"
+    # define the simulation inertia
+    I = Inertia
+    # NOTE: 重力傾斜トルク L = 3*mu/R^3 * (R_hat x I R_hat) は質量に依存しない．
+    #       mass は並進運動（と Vizard 表示）にしか効かないため，姿勢結果には影響しない．
+    scObject.hub.mHub = mass  # kg - spacecraft mass
+    scObject.hub.r_BcB_B = Bc  # m - position vector of body-fixed point B relative to CM
+    scObject.hub.IHubPntBc_B = simHelpers.np2EigenMatrix3d(I)
+
+    # add spacecraft object to the simulation process
+    scSim.AddModelToTask(simTaskName, scObject)
+
+
+
+    # Gravity
+
+    # clear prior gravitational body and SPICE setup definitions
+    gravFactory = simIncludeGravBody.gravBodyFactory()
+
+    # setup Earth Gravity Body
+    earth = gravFactory.createEarth()
+    earth.isCentralBody = True  # ensure this is the central gravitational body
+
+    # attach gravity model to spacecraft
+    gravFactory.addBodiesTo(scObject)
+
+
+
+
+    # Gravity Gradient Torque
+    # 外乱はこの重力傾斜トルクのみ．球面調和項(J2)・大気抵抗・SRP・第三体は入れていない．
+    ggEff = GravityGradientEffector.GravityGradientEffector()
+    ggEff.ModelTag = scObject.ModelTag
+    scObject.addDynamicEffector(ggEff)
+    scSim.AddModelToTask(simTaskName, ggEff)
+    ggEff.addPlanetName(earth.planetName)
+
+
+
+    # Orbit info
+    oe = orbitalMotion.ClassicElements()
+    n_rev_per_day = orbit_data["n_rev_per_day"]
+    n_rad_per_sec = n_rev_per_day * 2.0 * np.pi / (24.0 * 3600.0)
+
+    oe.a = (earth.mu / (n_rad_per_sec ** 2)) ** (1.0 / 3.0)  # meters
+
+    oe.e = orbit_data["e"]
+    oe.i = orbit_data["i"] * macros.D2R
+    oe.Omega = orbit_data["Omega"] * macros.D2R
+    oe.omega = orbit_data["omega"] * macros.D2R
+    oe.f = orbit_data["f"] * macros.D2R
+
+    rN, vN = orbitalMotion.elem2rv(earth.mu, oe)
+
+    scObject.hub.r_CN_NInit = rN  # m   - r_CN_N
+    scObject.hub.v_CN_NInit = vN  # m/s - v_CN_N
+
+
+
+
+    #
+    #   初期姿勢・初期角速度
+    #
+    #   Basilisk の hub.sigma_BNInit / omega_BN_BInit は必ず「慣性系 N 基準」なので，
+    #   LVLH 基準で与えたい場合はここで慣性系基準に変換してから渡す．
+    #
+    sigma_use = np.asarray(sigma_BNInit, dtype=float).flatten()
+    omega_use = np.asarray(omega_BN_BInit, dtype=float).flatten()
+
+    if attitude_frame == "lvlh":
+        # 入力 sigma_BNInit を「LVLH 系からのずれ」= C_BL と解釈する
+        HN = hill_dcm(rN, vN)              # [HN] : N -> H(LVLH)
+        C_BL = rbk.MRP2C(sigma_use)        # [BL] : L(=H) -> B
+        C_BN = C_BL @ HN                   # [BN] : N -> B
+        sigma_use = rbk.C2MRP(C_BN)
+
+        # 地球指向を保つには軌道角速度分だけ回り続ける必要があるので，
+        # omega_LN を B 系成分に直して上乗せする．
+        n_orbit = np.sqrt(earth.mu / oe.a ** 3)        # 平均運動 [rad/s]
+        omega_LN_L = np.array([0.0, 0.0, n_orbit])     # LVLH 系の第3軸 = 軌道面法線まわり
+        omega_use = C_BL @ omega_LN_L + omega_use      # 入力は「軌道角速度からのずれ」
+    elif attitude_frame != "inertial":
+        raise ValueError(
+            f"attitude_frame must be 'inertial' or 'lvlh', got {attitude_frame!r}"
+        )
+
+    scObject.hub.sigma_BNInit = sigma_use.reshape(3, 1).tolist()
+    scObject.hub.omega_BN_BInit = omega_use.reshape(3, 1).tolist()  # rad/s - omega_BN_B
+
+    samplingTime = simHelpers.samplingTime(
+        simulationTime,
+        simulationTimeStep,
+        numDataPoints
+    )
+    scLog = scObject.scStateOutMsg.recorder(samplingTime)
+    scSim.AddModelToTask(simTaskName, scLog)
+
+    # 重力傾斜トルクそのものを記録しておくと，実装の妥当性を直接確認できる．
+    # 期待されるオーダーは |L| ~ 3 n^2 dI （本ケースでは約 5.8e-7 N m）．
+    # メッセージ名が Basilisk のバージョンで異なる可能性があるため，
+    # 失敗してもシミュレーション本体は走るようにしておく．
+    ggLog = None
+    try:
+        ggLog = ggEff.gravityGradientOutMsg.recorder(samplingTime)
+        scSim.AddModelToTask(simTaskName, ggLog)
+    except Exception as e:  # noqa: BLE001 - ログ取得できなくても計算は継続させたい
+        print(f"[warn] gravity gradient torque logging disabled: {e}")
+
+    # if this scenario is to interface with the BSK Viz, uncomment the following lines
+    if vizSupport.vizFound:
+        viz = vizSupport.enableUnityVisualization(scSim, simTaskName, scObject
+                                                  , modelDictionaryKeyList="6USat"
+                                                  # , saveFile=fileName
+                                                  )
+        viz.settings.linesAndFramesLineWidth = 2
+        viz.settings.spacecraftCSon = True
+
+    #
+    #   initialize Simulation
+    #
+    scSim.InitializeSimulation()
+
+    #
+    #   configure a simulation stop time and execute the simulation run
+    #
+    scSim.ConfigureStopTime(simulationTime)
+    scSim.ExecuteSimulation()
+
+    np.set_printoptions(precision=16)
+    
+
+    #
+    #   plot the results
+    #
+    timeLineSet = scLog.times() * macros.NANO2MIN
+    plt.close("all")  # clears out plots from earlier test runs
+
+    sigmaBN = scLog.sigma_BN # 姿勢(MRP)：N座標系に対するB座標系の姿勢
+    omegaBN = scLog.omega_BN_B # 角速度
+    rCN = scLog.r_CN_N # 位置
+    vCN = scLog.v_CN_N # 速度
+
+    radius = np.linalg.norm(rCN, axis=1)
+    speed = np.linalg.norm(vCN, axis=1)
+    altitude = radius - earth.radEquator
+
+    plt.figure(1)
+
+    # NOTE: |sigma| > 1 になると Basilisk が shadow set に切り替えるため，
+    #       この図には不連続なジャンプが現れる．これは仕様でありバグではない．
+    #       姿勢角そのものを見たい場合は figure 3 のオイラー角を参照すること．
+    for idx in range(3):
+        plt.plot(
+            timeLineSet,
+            sigmaBN[:, idx],
+            color = simHelpers.getLineColor(idx, 3),
+            label = rf"$\sigma_{idx+1}$"
+        )
+
+    plt.legend()
+    plt.xlabel("Time [min]")
+    plt.ylabel("MRP")
+    plt.grid(True)
+    plt.tight_layout()
+
+    # lvlh plot!!!!
+    n_orbit = np.sqrt(earth.mu / oe.a ** 3)
+    omega_LN_L = np.array([0.0, 0.0, n_orbit])
+
+    omegaBL_data = np.zeros((len(sigmaBN), 3))
+    eulerData = np.zeros((len(sigmaBN), 3))
+
+    for i in range(len(sigmaBN)):
+        C_BN = rbk.MRP2C(sigmaBN[i, :])
+        HN = hill_dcm(rCN[i, :], vCN[i, :])
+        C_BL = C_BN @ HN.T
+
+        # 1. Euler cal
+        C_euler = C_BL if attitude_frame == "lvlh" else C_BN
+        eulerData[i, :] = rbk.C2Euler321(C_euler) * macros.R2D
+
+        # 2. lvlh angular
+        if attitude_frame == "lvlh":
+            omega_BL_B = omegaBN[i, :] - (C_BL @ omega_LN_L)
+        else:
+            omega_BL_B = omegaBN[i, :] # when inertial, use original
+
+        omegaBL_data[i, :] = omega_BL_B * macros.R2D
+
+
+    plt.figure(2)
+    label_prefix = "LVLH Relative " if attitude_frame == "lvlh" else ""
+
+    for idx in range(3):
+        plt.plot(
+            timeLineSet,
+            omegaBL_data[:, idx],
+            color=simHelpers.getLineColor(idx, 3),
+            label=rf'$\omega_{{BL, {idx+1}}}$'
+        )
+
+    plt.legend()
+    plt.xlabel("Time [min]")
+    plt.ylabel(f"{label_prefix}Angular Velocity [deg/s]")
+    plt.grid(True)
+    plt.tight_layout()
+
+    plt.figure(3)
+
+    eulerData = np.zeros((len(sigmaBN),3))
+
+    # attitude_frame="lvlh" のときは LVLH 系に対する姿勢角（＝地球指向からのずれ）を出す．
+    # "inertial" のときは従来どおり慣性系 N に対する姿勢角．
+    for i in range(len(sigmaBN)):
+        C = rbk.MRP2C(sigmaBN[i,:])                      # [BN]
+        if attitude_frame == "lvlh":
+            C = C @ hill_dcm(rCN[i, :], vCN[i, :]).T     # [BL] = [BN][HN]^T
+        # C2Euler321 の戻り値は [yaw, pitch, roll] の順
+        eulerData[i,:] = rbk.C2Euler321(C) * macros.R2D
+
+    eulerRefLabel = "LVLH" if attitude_frame == "lvlh" else "Inertial"
+
+    plt.plot(
+        timeLineSet,
+        eulerData[:, 2],
+        label="Roll"
+    )
+
+    plt.plot(
+        timeLineSet,
+        eulerData[:, 1],
+        label="Pitch"
+    )
+
+    plt.plot(
+        timeLineSet,
+        eulerData[:, 0],
+        label="Yaw"
+    )
+
+
+    plt.xlabel("Time [min]")
+    plt.ylabel(f"Attitude Angle w.r.t. {eulerRefLabel} [deg]")
+    plt.legend()
+    plt.grid(True)
+    plt.tight_layout()
+
+    plt.figure(4)
+
+    for idx in range(3):
+        plt.plot(
+            timeLineSet,
+            rCN[:, idx] / 1000.0,
+            color=simHelpers.getLineColor(idx, 3),
+            label=rf"$r_{idx+1}$"
+        )
+
+    plt.xlabel("Time [min]")
+    plt.ylabel("Position [km]")
+    plt.legend()
+    plt.grid(True)
+    plt.tight_layout()
+
+    plt.figure(5)
+
+    for idx in range(3):
+        plt.plot(
+            timeLineSet,
+            vCN[:, idx],
+            color=simHelpers.getLineColor(idx, 3),
+            label=rf"$v_{idx+1}$"
+        )
+
+    plt.xlabel("Time [min]")
+    plt.ylabel("Velocity [m/s]")
+    plt.legend()
+    plt.grid(True)
+    plt.tight_layout()
+
+    plt.figure(6)
+
+    plt.plot(
+        timeLineSet,
+        altitude / 1000.0,
+        label="Altitude"
+    )
+
+    plt.xlabel("Time [min]")
+    plt.ylabel("Altitude [km]")
+    plt.legend()
+    plt.grid(True)
+    plt.tight_layout()
+
+    plt.figure(7)
+
+    plt.plot(
+        timeLineSet,
+        speed,
+        label="Speed"
+    )
+
+    plt.xlabel("Time [min]")
+    plt.ylabel("Speed [m/s]")
+    plt.legend()
+    plt.grid(True)
+    plt.tight_layout()
+
+    #
+    #   Gravity gradient torque (記録できた場合のみ)
+    #
+    ggTorque = None
+    if ggLog is not None:
+        try:
+            ggTorque = np.asarray(ggLog.gravityGradientTorque_B)
+        except Exception as e:  # noqa: BLE001
+            print(f"[warn] could not read gravity gradient torque: {e}")
+
+    if ggTorque is not None and ggTorque.size:
+        plt.figure(8)
+
+        for idx in range(3):
+            plt.plot(
+                timeLineSet,
+                ggTorque[:, idx],
+                color=simHelpers.getLineColor(idx, 3),
+                label=rf"$L_{idx+1}$"
+            )
+
+        plt.xlabel("Time [min]")
+        plt.ylabel("Gravity Gradient Torque [N m]")
+        plt.legend()
+        plt.grid(True)
+        plt.tight_layout()
+
+    if show_plots:
+        plt.show()
+
+    # close the plots being saved off to avoid over-writing old and new figures
+    plt.close("all")
+
+
+    #
+    #   export data to csv
+    #
+
+    time_min = scLog.times() * macros.NANO2MIN
+
+    df = pd.DataFrame({
+        "Time min" : time_min,
+
+        "sigma_1" : sigmaBN[:,0],
+        "sigma_2" : sigmaBN[:,1],
+        "sigma_3" : sigmaBN[:,2],
+
+        "omega_1_deg_s" : omegaBL_data[:,0],
+        "omega_2_deg_s" : omegaBL_data[:,1],
+        "omega_3_deg_s" : omegaBL_data[:,2],
+
+        "Roll_deg" : eulerData[:, 2],
+        "Pitch_deg" : eulerData[:, 1],
+        "Yaw_deg" : eulerData[:, 0],
+
+        "r_x_km" : rCN[:,0] / 1000.0,
+        "r_y_km" : rCN[:,1] / 1000.0,
+        "r_z_km" : rCN[:,2] / 1000.0,
+
+        "v_x_m_s" : vCN[:,0],
+        "v_y_m_s" : vCN[:,1],
+        "v_z_m_s" : vCN[:,2],
+
+        "radius_km" : radius / 1000.0,
+        "altitude_km" : altitude / 1000.0,
+        "speed_m_s" : speed
+    })
+
+    if ggTorque is not None and ggTorque.size:
+        df["L_gg_x_Nm"] = ggTorque[:, 0]
+        df["L_gg_y_Nm"] = ggTorque[:, 1]
+        df["L_gg_z_Nm"] = ggTorque[:, 2]
+
+    if save_csv:
+        # 出力先ディレクトリが無いと，長時間の計算が終わった最後に
+        # FileNotFoundError で落ちてしまうため，ここで作っておく．
+        out_dir = os.path.dirname(os.path.abspath(save_csv))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+
+        df.to_csv(
+            save_csv,
+            index=False
+        )
+        print(f"CSV saved: {os.path.abspath(save_csv)}")
+
+    return df
+
+
+#
+# This statement below ensures that the unit test scrip can be run as a
+# stand-along python script
+#
+if __name__ == "__main__":
+    # ------------------------------------------------------------------
+    # 慣性モーメントの軸配置について（重力傾斜安定の古典的条件）
+    #
+    #   Lagrange 安定領域:  I_pitch(軌道面法線) > I_roll(進行方向) > I_yaw(天底)
+    #
+    #   attitude_frame="inertial" の現行設定（Omega=0, omega=0, f=0, i=97.0347 deg）
+    #   では t=0 において
+    #       x_B -> 天底方向     (I = 1.69, 中間)
+    #       y_B -> 軌道面法線   (I = 1.71, 最大)
+    #       z_B -> 進行方向     (I = 1.56, 最小)
+    #   となり，I_roll(1.56) < I_yaw(1.69) なのでピッチ方程式
+    #       I_pitch * theta_dd + 3 n^2 (I_roll - I_yaw) * theta = 0
+    #   の符号が反転し，ピッチは指数的に発散する（＝重力傾斜安定ではない）．
+    #
+    #   I = diag(1.69, 1.71, 1.56) を安定側で使うなら
+    #       z_B(最小 1.56) -> 天底 / y_B(最大 1.71) -> 軌道面法線 / x_B(1.69) -> 進行方向
+    #   となるように初期姿勢を組むこと．
+    #
+    #   そのときのピッチ微小振動の解析解:
+    #       w_theta = n * sqrt(3 (I_roll - I_yaw) / I_pitch)
+    #               = n * sqrt(3 * 0.13 / 1.71) = 0.4776 n
+    #   n = 1.1314e-3 rad/s（軌道周期 5554 s, 高度約 398 km）より
+    #       ピッチ libration 周期 ~ 11630 s ~ 194 min ~ 2.09 周回
+    #   計算結果のピッチ周期がこの値に一致すれば実装は正しい．
+    # ------------------------------------------------------------------
+
+    sigma_init = rbk.euler3212MRP([
+    1.0 * macros.D2R, # yaw
+    1.0 * macros.D2R, # pitch
+    0.0 * macros.D2R # roll
+    ])
+    orbit_data = {
+        "n_rev_per_day" : 15.55741064,
+        "e" : 0.0, # 離心率
+        "i" : 97.0347, # 軌道傾斜角[deg]
+        "Omega" : 0.0, # 昇交点赤経[deg]
+        "omega" : 0.0, # 近点引数[deg]
+        "f" : 0.0, # 真近点角[deg]
+    }
+    run(
+        show_plots = True,  # show_plots
+        save_csv = "workspace/compare test/3_LVLH.csv", # csv_file_name
+        Inertia =
+        [1.69, 0., 0.
+        ,0., 1.71, 0.
+        ,0., 0., 1.56], # 慣性モーメント（テンソル）[kg m2]
+        Bc = [[0.001], [0.001], [0.001]], # 重心位置[m]
+        mass = 50.0, # 質量[kg] ※重力傾斜トルクは質量に依存しないので姿勢結果には効かない
+                     #             （Vizard の "6USat" 表示とは整合していない点に注意）
+        sigma_BNInit = sigma_init, # 初期MRP[-]
+        omega_BN_BInit = [[0.0 * macros.D2R], [0.0 * macros.D2R], [0.0 * macros.D2R]],  # 初期角速度[rad/s] - omega_BN_B
+        simulation_timestep = 0.1, # [s] GGの時定数(>1000 s)に対し RK4 なら十分
+        max_simulationTime = macros.min2nano(1440.), # [ナノ秒]
+        numDataPoints = 1440, # number of Data Sampling Points[-]
+        orbit_data = orbit_data,
+        # "inertial": 上の初期値を慣性系 N 基準として解釈（慣性固定に近い運動）
+        # "lvlh"    : 上の初期値を LVLH 系からのずれ＋軌道角速度からのずれとして解釈
+        #             （地球指向衛星の重力傾斜安定を見たい場合はこちら）
+        attitude_frame = "inertial"
+    )
